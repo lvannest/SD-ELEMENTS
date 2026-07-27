@@ -1,0 +1,88 @@
+import os
+import sqlite3
+import hashlib
+import pickle
+import base64
+from flask import Flask, request, jsonify, render_template_string
+
+app = Flask(__name__)
+
+# FLAW 1: Hardcoded Secret Key & Sensitive API Tokens
+app.secret_key = "SUPER_SECRET_HARDCODED_KEY_12345"
+AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+def get_db():
+    conn = sqlite3.connect('app.db')
+    return conn
+
+# FLAW 2: Weak Password Hashing (MD5) & SQL Injection
+@app.route('/login', methods=['POST'])
+def login():
+    data = request.get_json() or {}
+    username = data.get('username', '')
+    password = data.get('password', '')
+    
+    # Insecure MD5 hashing
+    hashed_pw = hashlib.md5(password.encode()).hexdigest()
+    
+    # Vulnerable to SQL Injection via string formatting
+    query = f"SELECT id, username, role FROM users WHERE username = '{username}' AND password = '{hashed_pw}'"
+    
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute(query)  # Trigger: SQL Injection (CWE-89)
+    user = cursor.fetchone()
+    
+    if user:
+        return jsonify({"status": "success", "user_id": user[0], "role": user[2]})
+    return jsonify({"status": "failed"}), 401
+
+# FLAW 3: Broken Object Level Authorization (IDOR / BOLA)
+@app.route('/api/user/profile', methods=['GET'])
+def get_profile():
+    # Takes user_id directly from query param without validating session/token
+    user_id = request.args.get('user_id')
+    
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute("SELECT username, email, credit_card FROM users WHERE id = ?", (user_id,))
+    profile = cursor.fetchone()
+    
+    if profile:
+        return jsonify({"username": profile[0], "email": profile[1], "card": profile[2]})
+    return jsonify({"error": "Not found"}), 404
+
+# FLAW 4: Reflected Cross-Site Scripting (XSS)
+@app.route('/welcome', methods=['GET'])
+def welcome():
+    name = request.args.get('name', 'Guest')
+    # Unsanitized user input rendered directly into HTML string template
+    template = f"<h1>Welcome to our portal, {name}!</h1>"
+    return render_template_string(template)  # Trigger: SSTI / XSS (CWE-79)
+
+# FLAW 5: Arbitrary File Read / Path Traversal
+@app.route('/download', methods=['GET'])
+def download_file():
+    filename = request.args.get('file', '')
+    # No path sanitization (e.g., allows '../../etc/passwd')
+    file_path = os.path.join('/var/www/uploads', filename)
+    
+    with open(file_path, 'r') as f:
+        content = f.read()  # Trigger: Path Traversal (CWE-22)
+    return jsonify({"content": content})
+
+# FLAW 6: Insecure Deserialization (Pickle)
+@app.route('/api/session/restore', methods=['POST'])
+def restore_session():
+    raw_cookie = request.headers.get('X-Session-Data', '')
+    try:
+        # Insecure unpickling of user-controlled base64 input
+        decoded = base64.b64decode(raw_cookie)
+        session_obj = pickle.loads(decoded)  # Trigger: Insecure Deserialization (CWE-502)
+        return jsonify({"session": str(session_obj)})
+    except Exception as e:
+        # FLAW 7: Information Disclosure in Error Messages
+        return jsonify({"error_details": str(e), "traceback": "Internal Execution Failed"}), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=True)  # FLAW 8: Debug Mode in Production
